@@ -1,6 +1,7 @@
 # Build and simulation artifacts
 obj_dir/
 sim_build/
+build/
 logs/
 *.vcd
 *.vvp
