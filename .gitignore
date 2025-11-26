@@ -1,0 +1,38 @@
+# Build and simulation artifacts
+obj_dir/
+sim_build/
+logs/
+*.vcd
+*.vvp
+*.fst
+*.dmp
+*.log
+*.out
+*.wav
+
+# Generated files
+*.hex
+*.bin
+*.elf
+dumps/
+waveforms/
+
+# Tool caches
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+__pycache__/
+.cache/
+
+# Python virtual environments
+.env/
+.venv/
+venv/
+
+# Coverage
+cover/
+coverage/
+*.gcda
+*.gcno
