@@ -24,12 +24,16 @@ SV_SOURCES ?= \
 	rtl/rob/rv10k_rob.sv \
 	rtl/rv10k_core.sv \
 	sim/mem_model.sv \
-	sim/top_tb.sv
+	sim/top_tb.sv \
+	sim/riscv_tests_tb.sv
 SV_EXTRA := $(filter-out $(TOP_TB),$(SV_SOURCES))
 SIM_BUILD ?= build/sim
 RISCV_PREFIX ?=
+RISCV_TESTS_TOP ?= sim/riscv_tests_tb.sv
+RISCV_TESTS_BUILD ?= build/riscv_tests
+RISCV_TESTS_SOURCES := $(filter-out $(RISCV_TESTS_TOP),$(SV_SOURCES))
 
-.PHONY: all help detect-toolchain lint sim perf-smoke test clean format
+.PHONY: all help detect-toolchain lint sim perf-smoke test clean format regression riscv-tests riscv-tests-sim
 
 all: help
 
@@ -39,6 +43,7 @@ help:
 	@echo "  make lint              # run Verilator lint"
 	@echo "  make sim               # run default Verilator simulation"
 	@echo "  make perf-smoke        # run perf counter smoke test"
+	@echo "  make riscv-tests       # build and run riscv-tests ISA smoke"
 	@echo "  make regression        # run sim + perf smoke regression"
 	@echo "  make test              # placeholder for ISA regression"
 	@echo "  make clean             # remove build artifacts"
@@ -62,6 +67,12 @@ sim:
 perf-smoke:
 	@./scripts/perf_smoke.sh --build-dir $(SIM_BUILD)_perf --top $(TOP_TB) $(SV_EXTRA)
 
+riscv-tests-sim:
+	@./scripts/run_verilator.sh --build-dir $(RISCV_TESTS_BUILD) --top $(RISCV_TESTS_TOP) --top-module riscv_tests_tb --build-only $(RISCV_TESTS_SOURCES)
+
+riscv-tests:
+	@./scripts/run_riscv_tests.sh
+
 regression:
 	@./scripts/run_regression.sh
 
@@ -75,4 +86,4 @@ format:
 	@true
 
 clean:
-	rm -rf $(SIM_BUILD) obj_dir logs waveforms
+	rm -rf $(SIM_BUILD) $(RISCV_TESTS_BUILD) obj_dir logs waveforms

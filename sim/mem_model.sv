@@ -149,6 +149,9 @@ module mem_model #(
   assign imem_req_ready_o = !imem_resp_valid_q;
   assign imem_resp_valid_o = imem_resp_valid_q;
 
+  integer imem_dbg_cnt;
+  initial imem_dbg_cnt = 0;
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       imem_resp_valid_q <= 1'b0;
@@ -157,6 +160,10 @@ module mem_model #(
       if (imem_resp_valid_q && imem_resp_ready_i) begin
         imem_resp_valid_q <= 1'b0;
       end else if (!imem_resp_valid_q && imem_req_valid_i && imem_req_ready_o) begin
+        if (imem_dbg_cnt < 512) begin
+          imem_dbg_cnt <= imem_dbg_cnt + 1;
+          $display("[mem_model][imem] req addr=0x%0h", imem_req_i.addr);
+        end
         imem_resp_o.data  <= read_instr_word(imem_req_i.addr);
         imem_resp_o.fault <= 1'b0;
         imem_resp_valid_q <= 1'b1;
@@ -168,6 +175,9 @@ module mem_model #(
   assign dmem_resp_valid_o = dmem_resp_valid_q;
   assign dmem_resp_o       = dmem_resp_q;
 
+  integer dmem_dbg_cnt;
+  initial dmem_dbg_cnt = 0;
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       dmem_resp_valid_q <= 1'b0;
@@ -177,6 +187,10 @@ module mem_model #(
         dmem_resp_valid_q <= 1'b0;
       end
       if (dmem_req_valid_i && dmem_req_ready_o) begin
+        if (dmem_dbg_cnt < 512) begin
+          dmem_dbg_cnt <= dmem_dbg_cnt + 1;
+          $display("[mem_model][dmem] req addr=0x%0h store=%0b size=%0d", dmem_req_i.addr, dmem_req_i.is_store, dmem_req_i.size);
+        end
         dmem_resp_q.is_store <= dmem_req_i.is_store;
         if (dmem_req_i.is_store) begin
           write_data(dmem_req_i.addr, dmem_req_i.size, dmem_req_i.store_data);

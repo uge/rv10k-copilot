@@ -22,6 +22,8 @@ module rv10k_decode (
   logic uses_rs1_d;
   logic uses_rs2_d;
   logic has_imm_d;
+  logic is_csr_instr_d;
+  logic is_csr_imm_d;
 
   function automatic instr_format_e classify_format(input logic [6:0] opcode);
     instr_format_e fmt;
@@ -113,6 +115,22 @@ module rv10k_decode (
     endcase
     return has;
   endfunction
+
+  integer decode_dbg_cnt;
+  integer decode_sample_cnt;
+  integer decode_load_seen_cnt;
+  integer decode_store_seen_cnt;
+  logic   decode_warn_load_emitted;
+  logic   decode_warn_store_emitted;
+  initial begin
+    decode_dbg_cnt        = 0;
+    decode_sample_cnt     = 0;
+    decode_load_seen_cnt  = 0;
+    decode_store_seen_cnt = 0;
+    decode_warn_load_emitted  = 1'b0;
+    decode_warn_store_emitted = 1'b0;
+  end
+
   always_comb begin
     fmt_d       = classify_format(fetch_i.instr[6:0]);
     unit_d      = classify_unit(fetch_i.instr[6:0]);
@@ -120,9 +138,14 @@ module rv10k_decode (
     is_branch_d = is_branch_opcode(fetch_i.instr[6:0]);
     is_load_d   = is_load_opcode(fetch_i.instr[6:0]);
     is_store_d  = is_store_opcode(fetch_i.instr[6:0]);
-    uses_rs1_d  = uses_rs1_fmt(fmt_d);
-    uses_rs2_d  = uses_rs2_fmt(fmt_d);
-    has_imm_d   = has_imm_fmt(fmt_d);
+    is_csr_instr_d = (fetch_i.instr[6:0] == 7'b1110011) && (fetch_i.instr[14:12] != 3'b000);
+    is_csr_imm_d   = is_csr_instr_d && fetch_i.instr[14];
+    if (is_csr_imm_d) begin
+      imm_d = {{(XLEN-5){1'b0}}, fetch_i.instr[19:15]};
+    end
+    uses_rs1_d  = uses_rs1_fmt(fmt_d) && !is_csr_imm_d;
+    uses_rs2_d  = uses_rs2_fmt(fmt_d) && !is_csr_instr_d;
+    has_imm_d   = has_imm_fmt(fmt_d) || is_csr_imm_d;
   end
 
   always_ff @(posedge clk or negedge rst_n) begin
@@ -130,14 +153,18 @@ module rv10k_decode (
       decode_q <= '0;
       unused_fault <= '0;
     end else if (!stall_i) begin
+      logic [4:0] rd_d;
+      logic [4:0] rs2_d;
+      rd_d  = (fmt_d == INSTR_FMT_S || fmt_d == INSTR_FMT_B) ? 5'd0 : fetch_i.instr[11:7];
+      rs2_d = (fmt_d == INSTR_FMT_I || fmt_d == INSTR_FMT_U || fmt_d == INSTR_FMT_J) ? 5'd0 : fetch_i.instr[24:20];
       decode_q.valid  <= fetch_i.valid;
       decode_q.pc     <= fetch_i.pc;
       decode_q.instr  <= fetch_i.instr;
       decode_q.opcode <= fetch_i.instr[6:0];
-      decode_q.rd     <= (fmt_d == INSTR_FMT_S || fmt_d == INSTR_FMT_B) ? 5'd0 : fetch_i.instr[11:7];
+      decode_q.rd     <= rd_d;
       decode_q.funct3 <= fetch_i.instr[14:12];
       decode_q.rs1    <= fetch_i.instr[19:15];
-      decode_q.rs2    <= (fmt_d == INSTR_FMT_I || fmt_d == INSTR_FMT_U || fmt_d == INSTR_FMT_J) ? 5'd0 : fetch_i.instr[24:20];
+      decode_q.rs2    <= rs2_d;
       decode_q.imm    <= imm_d;
       decode_q.fmt    <= fmt_d;
       decode_q.issue_unit <= unit_d;
@@ -148,6 +175,29 @@ module rv10k_decode (
       decode_q.uses_rs1   <= uses_rs1_d;
       decode_q.uses_rs2   <= uses_rs2_d;
       unused_fault    <= fetch_i.fault;
+      if (fetch_i.valid) begin
+        decode_sample_cnt <= decode_sample_cnt + 1;
+        if (is_load_d) begin
+          decode_load_seen_cnt <= decode_load_seen_cnt + 1;
+        end
+        if (is_store_d) begin
+          decode_store_seen_cnt <= decode_store_seen_cnt + 1;
+        end
+      end
+      if (fetch_i.valid && (decode_dbg_cnt < 1024)) begin
+        decode_dbg_cnt <= decode_dbg_cnt + 1;
+        $display("[decode][trace] pc=0x%0h instr=0x%08h opcode=0x%02h fmt=%0d load=%0b store=%0b branch=%0b rd=%0d rs1=%0d rs2=%0d",
+                 fetch_i.pc, fetch_i.instr, fetch_i.instr[6:0], fmt_d, is_load_d, is_store_d, is_branch_d,
+                 rd_d, fetch_i.instr[19:15], rs2_d);
+      end
+      if (!decode_warn_load_emitted && (decode_sample_cnt >= 512) && (decode_load_seen_cnt == 0)) begin
+        decode_warn_load_emitted <= 1'b1;
+        $display("[decode][warn] First 512 instructions decoded without any loads. Investigate control flow.");
+      end
+      if (!decode_warn_store_emitted && (decode_sample_cnt >= 512) && (decode_store_seen_cnt == 0)) begin
+        decode_warn_store_emitted <= 1'b1;
+        $display("[decode][warn] First 512 instructions decoded without any stores. Investigate control flow.");
+      end
     end
   end
 

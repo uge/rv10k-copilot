@@ -100,6 +100,11 @@ module rv10k_lsq_stub (
     integer store_dbg_enq_cnt;
     integer store_dbg_drop_cnt;
     integer store_dbg_complete_cnt;
+    integer lsq_load_enq_dbg_cnt;
+    integer lsq_store_enq_dbg_cnt;
+    integer lsq_mem_req_dbg_cnt;
+    integer lsq_mem_resp_dbg_cnt;
+    integer lsq_completion_dbg_cnt;
     rv10k_pkg::lsu_mem_req_t  load_mem_req_payload;
     rv10k_pkg::lsu_mem_req_t  store_mem_req_payload;
     logic                  mem_req_sel_load;
@@ -112,6 +117,11 @@ module rv10k_lsq_stub (
       store_dbg_enq_cnt = 0;
       store_dbg_drop_cnt = 0;
       store_dbg_complete_cnt = 0;
+      lsq_load_enq_dbg_cnt = 0;
+      lsq_store_enq_dbg_cnt = 0;
+      lsq_mem_req_dbg_cnt = 0;
+      lsq_mem_resp_dbg_cnt = 0;
+      lsq_completion_dbg_cnt = 0;
     end
 
     function automatic logic [3:0] bytes_for_load(input logic [2:0] funct3);
@@ -440,6 +450,11 @@ module rv10k_lsq_stub (
                   $display("[lsq][debug] enqueue store pc=%0d instr_seq=%0d rob_seq=%0d exc=%0b", issue_bundle_i.pc,
                            issue_bundle_i.instr_seq, issue_bundle_i.rob_seq, exc_pending);
                 end
+                if (lsq_store_enq_dbg_cnt < 64) begin
+                  lsq_store_enq_dbg_cnt <= lsq_store_enq_dbg_cnt + 1;
+                  $display("[lsq][store] tail=%0d addr=0x%0h size=%0d rs2=0x%0h", store_tail_q, extend_addr(addr_index), size_bytes,
+                           issue_bundle_i.rs2_value);
+                end
               end
             end else begin
               if (drop_issue) begin
@@ -464,6 +479,12 @@ module rv10k_lsq_stub (
                 load_q[load_tail_q].exc_cause     <= exc_pending ? EXC_LOAD_MISALIGN : '0;
                 load_tail_q <= load_tail_q + 1'b1;
                 load_count_q <= load_count_q + 1'b1;
+                if (lsq_load_enq_dbg_cnt < 64) begin
+                  lsq_load_enq_dbg_cnt <= lsq_load_enq_dbg_cnt + 1;
+                  $display("[lsq][load] tail=%0d addr=0x%0h size=%0d unsigned=%0b rs1=0x%0h imm=0x%0h", load_tail_q,
+                           extend_addr(addr_index), size_bytes, load_q[load_tail_q].unsigned_load,
+                           issue_bundle_i.rs1_value, issue_bundle_i.imm);
+                end
               end
             end
           end
@@ -541,10 +562,25 @@ module rv10k_lsq_stub (
           end else begin
             if (load_mem_req_fire) begin
               exec_mem_req_pending_q <= 1'b0;
+              if (lsq_mem_req_dbg_cnt < 128) begin
+                lsq_mem_req_dbg_cnt <= lsq_mem_req_dbg_cnt + 1;
+                $display("[lsq][mem-req] load addr=0x%0h size=%0d", extend_addr(exec_addr_q), exec_size_q);
+              end
+            end
+            if (store_mem_req_fire) begin
+              if (lsq_mem_req_dbg_cnt < 128) begin
+                lsq_mem_req_dbg_cnt <= lsq_mem_req_dbg_cnt + 1;
+                $display("[lsq][mem-req] store addr=0x%0h size=%0d data=0x%0h", extend_addr(store_drain_entry_q.addr),
+                         store_drain_entry_q.size, store_drain_entry_q.data);
+              end
             end
             if (mem_resp_valid_i && mem_resp_ready_o && !mem_resp_i.is_store) begin
               exec_load_data_valid_q <= 1'b1;
               exec_load_data_q       <= mem_resp_i.load_data;
+              if (lsq_mem_resp_dbg_cnt < 128) begin
+                lsq_mem_resp_dbg_cnt <= lsq_mem_resp_dbg_cnt + 1;
+                $display("[lsq][mem-rsp] load data=0x%0h", mem_resp_i.load_data);
+              end
             end
             if (latency_cnt_q != 3'd0) begin
               latency_cnt_q <= latency_cnt_q - 3'd1;
@@ -572,6 +608,11 @@ module rv10k_lsq_stub (
                 end
                 completion_bundle_o <= bundle_d;
                 completion_valid_o  <= 1'b1;
+                if (lsq_completion_dbg_cnt < 128) begin
+                  lsq_completion_dbg_cnt <= lsq_completion_dbg_cnt + 1;
+                  $display("[lsq][completion] pc=0x%0h instr_seq=%0d load=%0b store=%0b exc=%0b", bundle_d.pc,
+                           bundle_d.instr_seq, exec_is_load_q, !exec_is_load_q, exec_exc_pending_q);
+                end
                 if (!exec_is_load_q && (store_dbg_complete_cnt < 8)) begin
                   store_dbg_complete_cnt <= store_dbg_complete_cnt + 1;
                   $display("[lsq][debug] store completion sent pc=%0d instr_seq=%0d exc=%0b drop_window=(%0d,%0d]", bundle_d.pc,

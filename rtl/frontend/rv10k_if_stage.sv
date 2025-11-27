@@ -1,6 +1,8 @@
 `timescale 1ns/1ps
 
-module rv10k_if_stage (
+module rv10k_if_stage #(
+  parameter logic [rv10k_pkg::XLEN-1:0] RESET_PC = 64'h8000_0000
+) (
   input  logic            clk,
   input  logic            rst_n,
   input  logic            stall_i,
@@ -17,6 +19,7 @@ module rv10k_if_stage (
   import rv10k_pkg::*;
   import rv10k_frontend_pkg::*;
   logic [XLEN-1:0] pc_q;
+  logic [XLEN-1:0] boot_pc_q;
   logic req_inflight_q;
   logic drop_resp_q;
   logic buffer_valid_q;
@@ -40,9 +43,12 @@ module rv10k_if_stage (
   assign imem_resp_fire     = imem_resp_valid_i && imem_resp_ready_o;
   assign fetch_o            = buffer_q;
 
+  integer redirect_dbg_cnt;
+  initial redirect_dbg_cnt = 0;
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      pc_q               <= '0;
+      pc_q               <= boot_pc_q;
       req_inflight_q     <= 1'b0;
       drop_resp_q        <= 1'b0;
       buffer_valid_q     <= 1'b0;
@@ -79,6 +85,22 @@ module rv10k_if_stage (
         buffer_valid_q <= 1'b0;
         buffer_q       <= '0;
       end
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      redirect_dbg_cnt <= 0;
+    end else if (redirect_valid_i && (redirect_dbg_cnt < 16)) begin
+      redirect_dbg_cnt <= redirect_dbg_cnt + 1;
+      $display("[if][redirect] pc<=0x%0h", redirect_pc_i);
+    end
+  end
+
+  initial begin
+    boot_pc_q = RESET_PC;
+    if (!$value$plusargs("start_pc=%h", boot_pc_q)) begin
+      // keep default
     end
   end
 endmodule

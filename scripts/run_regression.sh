@@ -20,6 +20,7 @@ Options:
 Tests:
   sim          Full Verilator simulation via "make sim"
   perf-smoke   Perf counter smoke via "make perf-smoke"
+  riscv-tests  rv64ui subset built from third_party/riscv-tests via "make riscv-tests"
 EOF
 }
 
@@ -65,6 +66,9 @@ run_test() {
     perf-smoke)
       cmd=(make perf-smoke)
       ;;
+    riscv-tests)
+      cmd=(make riscv-tests)
+      ;;
     *)
       echo "[regression] Unknown test '${name}'" >&2
       return 1
@@ -96,6 +100,13 @@ run_test() {
       summary=$(grep -F "[perf-smoke]" "${log_file}" | tail -1 || true)
       if [[ -z "${summary}" ]]; then
         echo "[regression] ${name} missing perf-smoke summary" | tee -a "${log_file}" >/dev/null
+        return 1
+      fi
+      ;;
+    riscv-tests)
+      summary=$(grep -F "[riscv-tests] summary" "${log_file}" | tail -1 || true)
+      if [[ -z "${summary}" ]]; then
+        echo "[regression] ${name} missing riscv-tests summary" | tee -a "${log_file}" >/dev/null
         return 1
       fi
       ;;

@@ -17,6 +17,7 @@ package rv10k_pkg;
   localparam int FLUSH_EPOCH_W = 4;
   localparam int EXC_CAUSE_W = 6;
   localparam logic [EXC_CAUSE_W-1:0] CAUSE_BREAKPOINT       = EXC_CAUSE_W'(3);
+  localparam logic [EXC_CAUSE_W-1:0] CAUSE_ILLEGAL_INSTR    = EXC_CAUSE_W'(2);
   localparam logic [EXC_CAUSE_W-1:0] CAUSE_MISALIGNED_LOAD  = EXC_CAUSE_W'(4);
   localparam logic [EXC_CAUSE_W-1:0] CAUSE_MISALIGNED_STORE = EXC_CAUSE_W'(6);
   localparam logic [EXC_CAUSE_W-1:0] CAUSE_ECALL_MMODE      = EXC_CAUSE_W'(11);

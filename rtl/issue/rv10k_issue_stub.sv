@@ -1,6 +1,8 @@
 `timescale 1ns/1ps
 
-module rv10k_issue_stub (
+module rv10k_issue_stub #(
+  parameter string NAME = ""
+) (
   input  logic                      clk,
   input  logic                      rst_n,
   input  logic                      queue_empty_i,
@@ -17,6 +19,8 @@ module rv10k_issue_stub (
   import rv10k_pkg::*;
 
   logic operands_ready;
+  integer issue_notready_dbg_cnt;
+  initial issue_notready_dbg_cnt = 0;
   always_comb begin
     logic rs1_ready;
     logic rs2_ready;
@@ -44,9 +48,31 @@ module rv10k_issue_stub (
         bundle_d.rs2_value_valid = (queue_head_i.rs2 == 5'd0) ? 1'b1 : rs2_value_valid_i;
         issue_valid_o  <= 1'b1;
         issue_bundle_o <= bundle_d;
+        if ((queue_head_i.rob_seq >= 30) && (queue_head_i.rob_seq <= 80)) begin
+          $display("[issue][%s][fire] seq=%0d instr=0x%08h rs1_ready=%0b rs2_ready=%0b", NAME, queue_head_i.rob_seq,
+                   queue_head_i.instr, rs1_value_valid_i || (queue_head_i.rs1 == 5'd0), rs2_value_valid_i || (queue_head_i.rs2 == 5'd0));
+        end
       end else begin
         issue_valid_o  <= 1'b0;
+        if (!queue_empty_i && ready_i && !operands_ready &&
+            (queue_head_i.rob_seq >= 30) && (queue_head_i.rob_seq <= 80)) begin
+          $display("[issue][%s][stall] seq=%0d instr=0x%08h rs1_req=%0b ready=%0b rs2_req=%0b ready=%0b", NAME, queue_head_i.rob_seq,
+                   queue_head_i.instr,
+                   queue_head_i.uses_rs1, (queue_head_i.rs1 == 5'd0) ? 1'b1 : rs1_value_valid_i,
+                   queue_head_i.uses_rs2, (queue_head_i.rs2 == 5'd0) ? 1'b1 : rs2_value_valid_i);
+        end
       end
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      issue_notready_dbg_cnt <= 0;
+    end else if (!queue_empty_i && !ready_i && (issue_notready_dbg_cnt < 64) &&
+                 (queue_head_i.rob_seq >= 30) && (queue_head_i.rob_seq <= 80)) begin
+      issue_notready_dbg_cnt <= issue_notready_dbg_cnt + 1;
+      $display("[issue][%s][not-ready] seq=%0d instr=0x%08h operands_ready=%0b", NAME, queue_head_i.rob_seq,
+               queue_head_i.instr, operands_ready);
     end
   end
 

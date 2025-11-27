@@ -30,7 +30,7 @@ for prefix in "${CANDIDATES[@]}"; do
     fi
     exit 0
   fi
-fi
+done
 
 echo "[detect_toolchain] No supported RISC-V toolchain found in PATH" >&2
 exit 1

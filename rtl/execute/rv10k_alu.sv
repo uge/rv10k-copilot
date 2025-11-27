@@ -10,7 +10,13 @@ module rv10k_alu (
   input  logic                      completion_ready_i,
   output logic                      completion_valid_o,
   output rv10k_pkg::rename_bundle_t completion_bundle_o,
-  output logic                      unit_ready_o
+  output logic                      unit_ready_o,
+  output logic                      csr_cmd_valid_o,
+  output logic                      csr_cmd_write_o,
+  output logic [11:0]               csr_cmd_addr_o,
+  output logic [rv10k_pkg::XLEN-1:0] csr_cmd_wdata_o,
+  input  logic [rv10k_pkg::XLEN-1:0] csr_cmd_rdata_i,
+  input  logic                      csr_cmd_illegal_i
 );
   import rv10k_pkg::*;
 
@@ -38,6 +44,13 @@ module rv10k_alu (
   rename_bundle_t exec_q;
   logic           busy_q;
   logic [2:0]     latency_cnt_q;
+  logic           issue_is_csr;
+  logic           issue_is_csr_imm;
+  logic [11:0]    csr_addr_d;
+  logic [XLEN-1:0] csr_src_value_d;
+  logic           csr_write_en_d;
+  logic [XLEN-1:0] csr_new_value_d;
+  logic           csr_illegal_d;
   integer branch_dbg_cnt;
   initial branch_dbg_cnt = 0;
 
@@ -133,6 +146,14 @@ module rv10k_alu (
 
   function automatic logic is_mret_instr(input rename_bundle_t bundle);
     return is_priv_trap_imm(bundle, 12'h302);
+  endfunction
+
+  function automatic logic is_csr_instr(input rename_bundle_t bundle);
+    return (bundle.opcode == 7'b1110011) && (bundle.funct3 != 3'b000);
+  endfunction
+
+  function automatic logic is_csr_imm_instr(input rename_bundle_t bundle);
+    return is_csr_instr(bundle) && bundle.funct3[2];
   endfunction
 
   function automatic logic evaluate_branch(input rename_bundle_t bundle);
@@ -255,6 +276,49 @@ module rv10k_alu (
     endcase
   endfunction
 
+  assign issue_is_csr      = is_csr_instr(issue_bundle_i);
+  assign issue_is_csr_imm  = is_csr_imm_instr(issue_bundle_i);
+  assign csr_addr_d        = issue_valid_i ? issue_bundle_i.instr[31:20] : 12'd0;
+
+  always_comb begin
+    csr_src_value_d = '0;
+    if (issue_valid_i) begin
+      csr_src_value_d = issue_is_csr_imm ? issue_bundle_i.imm :
+                        mux_operand(issue_bundle_i.uses_rs1, issue_bundle_i.rs1_value, '0);
+    end
+  end
+
+  always_comb begin
+    csr_write_en_d = 1'b0;
+    csr_new_value_d = csr_cmd_rdata_i;
+    if (issue_valid_i && issue_is_csr) begin
+      unique case (issue_bundle_i.funct3)
+        3'b001, 3'b101: begin // CSRRW/CSRRWI
+          csr_write_en_d = 1'b1;
+          csr_new_value_d = csr_src_value_d;
+        end
+        3'b010, 3'b110: begin // CSRRS/CSRRSI
+          csr_write_en_d = (csr_src_value_d != '0);
+          csr_new_value_d = csr_cmd_rdata_i | csr_src_value_d;
+        end
+        3'b011, 3'b111: begin // CSRRC/CSRRCI
+          csr_write_en_d = (csr_src_value_d != '0);
+          csr_new_value_d = csr_cmd_rdata_i & ~csr_src_value_d;
+        end
+        default: begin
+          csr_write_en_d = 1'b0;
+          csr_new_value_d = csr_cmd_rdata_i;
+        end
+      endcase
+    end
+  end
+
+  assign csr_cmd_valid_o = (!busy_q) && issue_valid_i && issue_is_csr;
+  assign csr_cmd_addr_o  = csr_cmd_valid_o ? csr_addr_d : 12'd0;
+  assign csr_cmd_write_o = csr_cmd_valid_o && csr_write_en_d && !csr_cmd_illegal_i;
+  assign csr_cmd_wdata_o = csr_cmd_valid_o ? csr_new_value_d : '0;
+  assign csr_illegal_d  = issue_is_csr && csr_cmd_illegal_i;
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       exec_q            <= '0;
@@ -279,6 +343,9 @@ module rv10k_alu (
         is_ebreak_d = is_ebreak_instr(issue_bundle_i);
         is_mret_d   = is_mret_instr(issue_bundle_i);
         branch_like_d = branch_like(issue_bundle_i.opcode);
+        if (is_ecall_d) begin
+          $display("[alu][ecall] pc=0x%0h instr_seq=%0d", issue_bundle_i.pc, issue_bundle_i.instr_seq);
+        end
         if (issue_bundle_i.is_branch && (branch_dbg_cnt < 16)) begin
           logic [XLEN-1:0] dbg_lhs;
           logic [XLEN-1:0] dbg_rhs;
@@ -292,18 +359,23 @@ module rv10k_alu (
         exec_q            <= issue_bundle_i;
         exec_q.wb_valid   <= (issue_bundle_i.rd != 5'd0) && !issue_bundle_i.is_store;
         exec_q.wb_phys    <= issue_bundle_i.phys_rd;
-        exec_q.wb_data    <= compute_result(issue_bundle_i, op_d);
+        exec_q.wb_data    <= issue_is_csr ? csr_cmd_rdata_i :
+                              compute_result(issue_bundle_i, op_d);
         exec_q.branch_taken  <= is_mret_d ? 1'b1 :
                                  branch_like_d ? evaluate_branch(issue_bundle_i) : 1'b0;
         exec_q.branch_target <= is_mret_d ? csr_mepc_i :
                                  branch_like_d ? compute_branch_target(issue_bundle_i) : '0;
-        exec_q.exc_valid  <= is_ecall_d || is_ebreak_d;
+        exec_q.exc_valid  <= is_ecall_d || is_ebreak_d || csr_illegal_d;
         if (is_ecall_d) begin
           exec_q.exc_cause  <= CAUSE_ECALL_MMODE;
           exec_q.trap_value <= '0;
         end else if (is_ebreak_d) begin
           exec_q.exc_cause  <= CAUSE_BREAKPOINT;
           exec_q.trap_value <= issue_bundle_i.pc;
+        end else if (csr_illegal_d) begin
+          exec_q.exc_cause  <= CAUSE_ILLEGAL_INSTR;
+          exec_q.trap_value <= {{(XLEN-32){1'b0}}, issue_bundle_i.instr};
+          exec_q.wb_valid   <= 1'b0;
         end else begin
           exec_q.exc_cause  <= '0;
           exec_q.trap_value <= '0;

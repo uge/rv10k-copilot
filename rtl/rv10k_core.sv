@@ -1,6 +1,8 @@
 `timescale 1ns/1ps
 
-module rv10k_core (
+module rv10k_core #(
+  parameter logic [rv10k_pkg::XLEN-1:0] RESET_PC = 64'h8000_0000
+) (
   input  logic clk,
   input  logic rst_n,
   input  logic                        test_redirect_valid_i,
@@ -34,6 +36,15 @@ module rv10k_core (
 );
     // Small depth keeps completion backpressure visible in current smoke tests.
     localparam int COMPLETION_QUEUE_DEPTH = 8;
+
+  initial begin
+    if (rst_n !== 1'b0) begin
+      @(negedge rst_n);
+    end
+    $display("[rv10k_core][debug] rst asserted at %0t", $time);
+    @(posedge rst_n);
+    $display("[rv10k_core][debug] rst deasserted at %0t", $time);
+  end
 
   import rv10k_pkg::*;
   import rv10k_frontend_pkg::*;
@@ -92,8 +103,10 @@ module rv10k_core (
   logic completion_push_masked;
   logic completion_drop_entry;
   logic completion_pop;
+  logic completion_queue_pop;
   rename_bundle_t completion_push_bundle;
   logic completion_queue_ready;
+  logic completion_queue_empty;
   logic exec_int_completion_ready;
   logic exec_ls_completion_ready;
   logic exec_fp_completion_ready;
@@ -107,6 +120,10 @@ module rv10k_core (
   rename_bundle_t ls_completion_bundle;
   rename_bundle_t fp_completion_bundle;
   rv10k_pkg::rob_idx_t rob_tail_idx;
+  rv10k_pkg::rename_bundle_t completion_queue_head;
+  logic completion_bypass_valid_q;
+  rv10k_pkg::rename_bundle_t completion_bypass_bundle_q;
+  logic [rv10k_pkg::ROB_ENTRIES-1:0] dispatch_int_pending_mask_q;
    logic issue_fire;
   logic prf_alloc_valid;
   logic prf_write_valid;
@@ -129,6 +146,12 @@ module rv10k_core (
   logic trap_retire_valid;
   rv10k_pkg::trap_record_t trap_commit_info;
   logic pipe_flush;
+  logic csr_core_req_valid;
+  logic csr_core_write;
+  logic [11:0] csr_core_addr;
+  logic [rv10k_pkg::XLEN-1:0] csr_core_wdata;
+  logic [rv10k_pkg::XLEN-1:0] csr_core_rdata;
+  logic csr_core_illegal;
   logic checkpoint_ready;
   logic checkpoint_save;
   rv10k_pkg::checkpoint_id_t checkpoint_save_idx;
@@ -181,7 +204,9 @@ module rv10k_core (
   logic downstream_ready;
   logic rename_push;
 
-  rv10k_if_stage u_if (
+  rv10k_if_stage #(
+    .RESET_PC(RESET_PC)
+  ) u_if (
     .clk    (clk),
     .rst_n  (rst_n),
     .stall_i(front_stall),
@@ -228,7 +253,8 @@ module rv10k_core (
   );
 
   rv10k_dispatch_queue #(
-    .DEPTH(16)
+    .DEPTH(16),
+    .NAME("int")
   ) u_dispatch_int (
     .clk     (clk),
     .rst_n   (rst_n),
@@ -244,7 +270,8 @@ module rv10k_core (
   );
 
   rv10k_dispatch_queue #(
-    .DEPTH(16)
+    .DEPTH(16),
+    .NAME("ls")
   ) u_dispatch_ls (
     .clk     (clk),
     .rst_n   (rst_n),
@@ -260,7 +287,8 @@ module rv10k_core (
   );
 
   rv10k_dispatch_queue #(
-    .DEPTH(16)
+    .DEPTH(16),
+    .NAME("fp")
   ) u_dispatch_fp (
     .clk     (clk),
     .rst_n   (rst_n),
@@ -275,7 +303,7 @@ module rv10k_core (
     .empty_o (dispatch_fp_empty)
   );
 
-  rv10k_issue_stub u_issue_int (
+  rv10k_issue_stub #(.NAME("int")) u_issue_int (
     .clk            (clk),
     .rst_n          (rst_n),
     .queue_empty_i  (dispatch_int_empty),
@@ -290,7 +318,7 @@ module rv10k_core (
     .issue_bundle_o (issue_int_bus)
   );
 
-  rv10k_issue_stub u_issue_ls (
+  rv10k_issue_stub #(.NAME("ls")) u_issue_ls (
     .clk            (clk),
     .rst_n          (rst_n),
     .queue_empty_i  (dispatch_ls_empty),
@@ -305,7 +333,7 @@ module rv10k_core (
     .issue_bundle_o (issue_ls_bus)
   );
 
-  rv10k_issue_stub u_issue_fp (
+  rv10k_issue_stub #(.NAME("fp")) u_issue_fp (
     .clk            (clk),
     .rst_n          (rst_n),
     .queue_empty_i  (dispatch_fp_empty),
@@ -330,7 +358,13 @@ module rv10k_core (
     .completion_ready_i(exec_int_completion_ready),
     .completion_valid_o(exec_int_valid),
     .completion_bundle_o(exec_int_bus),
-    .unit_ready_o      (exec_int_ready)
+    .unit_ready_o      (exec_int_ready),
+    .csr_cmd_valid_o   (csr_core_req_valid),
+    .csr_cmd_write_o   (csr_core_write),
+    .csr_cmd_addr_o    (csr_core_addr),
+    .csr_cmd_wdata_o   (csr_core_wdata),
+    .csr_cmd_rdata_i   (csr_core_rdata),
+    .csr_cmd_illegal_i (csr_core_illegal)
   );
 
   rv10k_lsq_stub u_lsq (
@@ -504,6 +538,45 @@ module rv10k_core (
 
   assign needs_alloc = decode_bus.valid && (decode_bus.rd != 5'd0);
   assign rename_push = rename_bus.valid && !pipe_flush;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      dispatch_int_pending_mask_q <= '0;
+    end else begin
+      logic [rv10k_pkg::ROB_ENTRIES-1:0] pending_mask_d;
+      pending_mask_d = dispatch_int_pending_mask_q;
+      if (pipe_flush) begin
+        pending_mask_d = '0;
+      end else begin
+        if (rename_push && dispatch_int_sel) begin
+          pending_mask_d[rename_bus.rob_idx] = 1'b1;
+        end
+        if (dispatch_int_pop) begin
+          pending_mask_d[dispatch_int_head.rob_idx] = 1'b0;
+        end
+      end
+      dispatch_int_pending_mask_q <= pending_mask_d;
+    end
+  end
+
+  logic rob_head_targets_int;
+  logic rob_head_pending_in_dispatch;
+  logic dispatch_head_matches_rob;
+  assign rob_head_targets_int = rob_head_bus.valid && (rob_head_bus.issue_unit == rv10k_pkg::ISSUE_UNIT_INT);
+  assign rob_head_pending_in_dispatch = rob_head_targets_int && dispatch_int_pending_mask_q[rob_head_bus.rob_idx];
+  assign dispatch_head_matches_rob = !dispatch_int_empty && (dispatch_int_head.rob_idx == rob_head_bus.rob_idx);
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      rob_dispatch_gap_dbg_cnt <= 0;
+    end else if (!pipe_flush && rob_head_pending_in_dispatch && !dispatch_head_matches_rob &&
+                 (rob_dispatch_gap_dbg_cnt < 32)) begin
+      rob_dispatch_gap_dbg_cnt <= rob_dispatch_gap_dbg_cnt + 1;
+      $display("[rob][dispatch-gap] rob_idx=%0d rob_seq=%0d dispatch_head_idx=%0d dispatch_head_seq=%0d empty=%0b", rob_head_bus.rob_idx,
+               rob_head_bus.rob_seq, dispatch_int_head.rob_idx, dispatch_int_head.rob_seq, dispatch_int_empty);
+    end
+  end
+
   assign completion_queue_ready = !completion_full;
   assign downstream_ready = !rob_full;
   assign decode_imm12 = decode_bus.instr[31:20];
@@ -529,6 +602,23 @@ module rv10k_core (
   assign rename_stage_stall = decode_bus.valid && !rename_ready;
   assign completion_stall   = completion_full;
 
+  integer load_rename_dbg_cnt;
+  integer store_rename_dbg_cnt;
+  initial begin
+    load_rename_dbg_cnt  = 0;
+    store_rename_dbg_cnt = 0;
+  end
+  always_ff @(posedge clk) begin
+    if (rename_push && rename_bus.is_load && (load_rename_dbg_cnt < 256)) begin
+      load_rename_dbg_cnt <= load_rename_dbg_cnt + 1;
+      $display("[rv10k_core][rename] load pc=0x%0h rs1=%0d rd=%0d imm=0x%0h", rename_bus.pc, rename_bus.rs1, rename_bus.rd, rename_bus.imm);
+    end
+    if (rename_push && rename_bus.is_store && (store_rename_dbg_cnt < 256)) begin
+      store_rename_dbg_cnt <= store_rename_dbg_cnt + 1;
+      $display("[rv10k_core][rename] store pc=0x%0h rs1=%0d rs2=%0d imm=0x%0h", rename_bus.pc, rename_bus.rs1, rename_bus.rs2, rename_bus.imm);
+    end
+  end
+
   assign ls_head_is_store = !dispatch_ls_empty && dispatch_ls_head.is_store;
   assign ls_head_is_load  = !dispatch_ls_empty && dispatch_ls_head.is_load;
 
@@ -541,7 +631,7 @@ module rv10k_core (
     issue_int_ready = 1'b0;
     issue_ls_ready  = 1'b0;
     issue_fp_ready  = 1'b0;
-    if (!pipe_flush && completion_queue_ready) begin
+    if (!pipe_flush) begin
       if (int_operands_ready && exec_int_ready) begin
         issue_int_ready = 1'b1;
       end else if (ls_operands_ready && ls_unit_ready) begin
@@ -677,14 +767,41 @@ module rv10k_core (
 
   logic completion_accept_entry;
   logic completion_take_entry;
+  logic completion_bypass_fire;
   assign completion_accept_entry = completion_push_masked && completion_queue_ready &&
                                    (!pipe_flush || allow_flush_source_completion);
+  assign completion_bypass_fire = completion_push_masked && completion_full &&
+                                  !completion_bypass_valid_q &&
+                                  (completion_push_bundle_pre.rob_idx == rob_head_bus.rob_idx) &&
+                                  (!pipe_flush || allow_flush_source_completion);
   assign completion_push = completion_accept_entry;
   assign completion_push_bundle = completion_push_bundle_pre;
-  assign completion_take_entry = completion_push_pre && (completion_drop_entry || completion_accept_entry);
+  assign completion_take_entry = completion_push_pre &&
+                                 (completion_drop_entry || completion_accept_entry || completion_bypass_fire);
   assign completion_take_int = completion_take_entry && completion_sel_int;
   assign completion_take_ls  = completion_take_entry && completion_sel_ls;
   assign completion_take_fp  = completion_take_entry && completion_sel_fp;
+
+  integer completion_push_dbg_cnt;
+  initial completion_push_dbg_cnt = 0;
+  always_ff @(posedge clk) begin
+    if (completion_push && (completion_push_dbg_cnt < 256)) begin
+      completion_push_dbg_cnt <= completion_push_dbg_cnt + 1;
+      $display("[rv10k_core][completion] seq=%0d rob_idx=%0d valid=%0b drop=%0b sel_int=%0b exc=%0b branch=%0b taken=%0b", completion_push_bundle_pre.rob_seq,
+               completion_push_bundle_pre.rob_idx, completion_push_bundle_pre.valid, completion_drop_entry,
+               completion_sel_int, completion_push_bundle_pre.exc_valid, completion_push_bundle_pre.is_branch,
+               completion_push_bundle_pre.branch_taken);
+    end
+    if (completion_push && (completion_push_bundle_pre.rob_idx == '0)) begin
+      $display("[rv10k_core][completion-jal] pc=0x%0h target=0x%0h taken=%0b wb=%0b wb_phys=%0d", completion_push_bundle_pre.pc,
+               completion_push_bundle_pre.branch_target, completion_push_bundle_pre.branch_taken,
+               completion_push_bundle_pre.wb_valid, completion_push_bundle_pre.wb_phys);
+    end
+    if (completion_push && completion_push_bundle_pre.exc_valid) begin
+      $display("[rv10k_core][completion-exc] pc=0x%0h seq=%0d cause=%0d", completion_push_bundle_pre.pc,
+               completion_push_bundle_pre.rob_seq, completion_push_bundle_pre.exc_cause);
+    end
+  end
 
   logic completion_head_epoch_kill;
   assign completion_head_epoch_kill = epoch_should_drop(completion_head_bus);
@@ -710,8 +827,8 @@ module rv10k_core (
     end
   end
 
-  assign completion_debug_valid_o  = completion_push;
-  assign completion_debug_bundle_o = completion_push_bundle;
+  assign completion_debug_valid_o  = completion_push | completion_bypass_fire;
+  assign completion_debug_bundle_o = completion_push ? completion_push_bundle : completion_push_bundle_pre;
   assign commit_debug_valid_o      = commit_valid;
   assign commit_debug_bundle_o     = commit_debug_bundle_q;
 
@@ -726,10 +843,49 @@ module rv10k_core (
     .push_i       (completion_push),
     .push_bundle_i(completion_push_bundle),
     .full_o       (completion_full),
-    .pop_i        (completion_pop),
-    .empty_o      (completion_empty),
-    .bundle_o     (completion_head_bus)
+    .pop_i        (completion_queue_pop),
+    .empty_o      (completion_queue_empty),
+    .bundle_o     (completion_queue_head)
   );
+
+  assign completion_head_bus = completion_bypass_valid_q ? completion_bypass_bundle_q : completion_queue_head;
+  assign completion_empty    = completion_queue_empty && !completion_bypass_valid_q;
+  assign completion_queue_pop = completion_pop && !completion_bypass_valid_q;
+
+  integer completion_bypass_dbg_cnt;
+  initial completion_bypass_dbg_cnt = 0;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      completion_bypass_dbg_cnt <= 0;
+    end else if (completion_bypass_fire && (completion_bypass_dbg_cnt < 32)) begin
+      completion_bypass_dbg_cnt <= completion_bypass_dbg_cnt + 1;
+      $display("[completion][bypass] rob_seq=%0d rob_idx=%0d", completion_push_bundle_pre.rob_seq,
+               completion_push_bundle_pre.rob_idx);
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      completion_bypass_valid_q <= 1'b0;
+      completion_bypass_bundle_q <= '0;
+    end else begin
+      if (pipe_flush) begin
+        if (!flush_target_valid) begin
+          completion_bypass_valid_q <= 1'b0;
+        end else if (completion_bypass_valid_q &&
+                     (completion_bypass_bundle_q.rob_seq > flush_target_seq)) begin
+          completion_bypass_valid_q <= 1'b0;
+        end
+      end else if (completion_pop && completion_bypass_valid_q) begin
+        completion_bypass_valid_q <= 1'b0;
+      end
+
+      if (!completion_bypass_valid_q && completion_bypass_fire) begin
+        completion_bypass_valid_q  <= 1'b1;
+        completion_bypass_bundle_q <= completion_push_bundle_pre;
+      end
+    end
+  end
 
   rv10k_branch_predictor_stub u_bp (
     .resolve_valid_i        (completion_push_pre),
@@ -761,6 +917,28 @@ module rv10k_core (
                                   bp_redirect_valid       ? bp_redirect_target       :
                                   commit_redirect_valid  ? commit_redirect_target  :
                                   external_redirect_target;
+    integer redirect_core_dbg_cnt;
+    integer redirect_global_dbg_cnt;
+    initial begin
+      redirect_core_dbg_cnt   = 0;
+      redirect_global_dbg_cnt = 0;
+    end
+    always_ff @(posedge clk or negedge rst_n) begin
+      if (!rst_n) begin
+        redirect_core_dbg_cnt   <= 0;
+        redirect_global_dbg_cnt <= 0;
+      end else begin
+        if (commit_redirect_valid && (redirect_core_dbg_cnt < 16)) begin
+          redirect_core_dbg_cnt <= redirect_core_dbg_cnt + 1;
+          $display("[core][redirect] commit target=0x%0h", commit_redirect_target);
+        end
+        if (branch_redirect_valid && (redirect_global_dbg_cnt < 32)) begin
+          redirect_global_dbg_cnt <= redirect_global_dbg_cnt + 1;
+          $display("[core][redirect-all] target=0x%0h trap=%0b bp=%0b commit=%0b external=%0b", branch_redirect_target,
+                   trap_redirect_valid, bp_redirect_valid, commit_redirect_valid, external_redirect_valid);
+        end
+      end
+    end
   assign trap_should_clear_targeted = pipe_flush && flush_target_valid && trap_inflight_q &&
                                       (trap_inflight_seq_q > flush_target_seq);
 
@@ -772,9 +950,13 @@ module rv10k_core (
       if (trap_commit_valid || (pipe_flush && !flush_target_valid) || trap_should_clear_targeted) begin
         trap_inflight_q <= 1'b0;
         trap_inflight_seq_q <= '0;
+        if (trap_inflight_q) begin
+          $display("[core][trap] clear inflight seq=%0d reason=0x1", trap_inflight_seq_q);
+        end
       end else if (completion_push_masked && completion_push_bundle.exc_valid) begin
         trap_inflight_q <= 1'b1;
         trap_inflight_seq_q <= completion_push_bundle.rob_seq;
+        $display("[core][trap] arm seq=%0d", completion_push_bundle.rob_seq);
       end
     end
   end
@@ -793,6 +975,8 @@ module rv10k_core (
   initial branch_redirect_dbg_cnt = 0;
   integer perf_clear_dbg_cnt;
   initial perf_clear_dbg_cnt = 0;
+  integer rob_dispatch_gap_dbg_cnt;
+  initial rob_dispatch_gap_dbg_cnt = 0;
   always_ff @(posedge clk) begin
     if (pipe_flush && (flush_dbg_cnt < 16)) begin
       flush_dbg_cnt <= flush_dbg_cnt + 1;
@@ -1049,9 +1233,15 @@ module rv10k_core (
     .csr_write_i       (csr_write_i),
     .csr_addr_i        (csr_addr_i),
     .csr_wdata_i       (csr_wdata_i),
+    .core_req_valid_i   (csr_core_req_valid),
+    .core_write_i       (csr_core_write),
+    .core_addr_i        (csr_core_addr),
+    .core_wdata_i       (csr_core_wdata),
     .csr_resp_valid_o  (csr_resp_valid_o),
     .csr_rdata_o       (csr_rdata_o),
     .csr_illegal_o     (csr_illegal_o),
+    .core_rdata_o       (csr_core_rdata),
+    .core_illegal_o     (csr_core_illegal),
     .perf_i            (perf_o),
     .perf_clear_o      (perf_clear_mask),
     .trap_set_i        (trap_commit_valid),

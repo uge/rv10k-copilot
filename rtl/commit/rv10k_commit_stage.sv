@@ -55,6 +55,16 @@ module rv10k_commit_stage (
   initial drop_window_dbg_cnt = 0;
   integer store_commit_dbg_cnt;
   initial store_commit_dbg_cnt = 0;
+  integer commit_trace_cnt;
+  initial commit_trace_cnt = 0;
+  integer commit_wait_dbg_cnt;
+  initial commit_wait_dbg_cnt = 0;
+  integer commit_wait_long_cnt;
+  initial commit_wait_long_cnt = 0;
+  logic jal_debug_printed;
+  initial jal_debug_printed = 1'b0;
+  integer commit_redirect_dbg_cnt;
+  initial commit_redirect_dbg_cnt = 0;
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -71,6 +81,7 @@ module rv10k_commit_stage (
       trap_valid_o <= 1'b0;
       trap_o       <= '0;
       trap_ret_valid_o <= 1'b0;
+      commit_redirect_dbg_cnt <= 0;
     end else begin
       trap_valid_o <= 1'b0;
       trap_o       <= '0;
@@ -94,12 +105,46 @@ module rv10k_commit_stage (
       branch_redirect_valid_o <= commit_fire && completion_head_i.branch_taken;
       branch_redirect_target_o <= completion_head_i.branch_target;
       branch_redirect_instr_seq_o <= completion_head_i.instr_seq;
+      if (commit_fire && (commit_trace_cnt < 256)) begin
+        commit_trace_cnt <= commit_trace_cnt + 1;
+        $display("[commit][trace] pc=0x%0h instr=0x%08h rob_idx=%0d seq=%0d branch=%0b taken=%0b target=0x%0h exc=%0b cause=%0d",
+                 completion_head_i.pc, completion_head_i.instr, completion_head_i.rob_idx, completion_head_i.rob_seq,
+                 completion_head_i.is_branch, completion_head_i.branch_taken, completion_head_i.branch_target,
+                 completion_head_i.exc_valid, completion_head_i.exc_cause);
+      end
       store_commit_valid_o <= commit_fire && completion_head_i.is_store;
       store_commit_rob_idx_o <= completion_head_i.rob_idx;
       if (commit_fire && completion_head_i.is_store && (store_commit_dbg_cnt < 8)) begin
         store_commit_dbg_cnt <= store_commit_dbg_cnt + 1;
         $display("[commit][debug] store commit instr_seq=%0d exc=%0b drop_window=%0b rob_idx=%0d", completion_head_i.instr_seq,
                  completion_head_i.exc_valid, completion_drop_window_i, completion_head_i.rob_idx);
+      end
+      if (!commit_fire && (commit_wait_dbg_cnt < 32)) begin
+        commit_wait_dbg_cnt <= commit_wait_dbg_cnt + 1;
+        $display("[commit][wait] ready=%0b rob_empty=%0b completion_empty=%0b head_valid=%0b idx_match=%0b stall=%0b drop=%0b exc=%0b rob_head=%0d comp_head=%0d comp_seq=%0d", commit_ready,
+                 rob_empty_i, completion_empty_i, completion_head_i.valid, (completion_head_i.rob_idx == rob_head_i.rob_idx), stall_i,
+                 completion_drop_window_i, completion_head_i.exc_valid, rob_head_i.rob_idx, completion_head_i.rob_idx, completion_head_i.rob_seq);
+      end
+      if (!commit_fire && completion_head_i.valid && (completion_head_i.rob_seq >= 40) && (commit_wait_long_cnt < 128)) begin
+        commit_wait_long_cnt <= commit_wait_long_cnt + 1;
+        $display("[commit][wait-hi] ready=%0b rob_empty=%0b comp_empty=%0b idx_match=%0b drop=%0b rob_head=(%0d,%0d) comp_head=(%0d,%0d) instr=0x%08h", commit_ready,
+                 rob_empty_i, completion_empty_i, (completion_head_i.rob_idx == rob_head_i.rob_idx), completion_drop_window_i,
+                 rob_head_i.rob_idx, rob_head_i.rob_seq, completion_head_i.rob_idx, completion_head_i.rob_seq, completion_head_i.instr);
+      end
+      if (!jal_debug_printed && completion_head_i.valid && (completion_head_i.rob_idx == 0)) begin
+        jal_debug_printed <= 1'b1;
+        $display("[commit][jal] ready=%0b stall=%0b rob_head=%0d comp_head=%0d idx_match=%0b branch_taken=%0b target=0x%0h commit_fire=%0b", commit_ready,
+                 stall_i, rob_head_i.rob_idx, completion_head_i.rob_idx, (completion_head_i.rob_idx == rob_head_i.rob_idx), completion_head_i.branch_taken,
+                 completion_head_i.branch_target, commit_fire);
+      end
+      if (commit_fire && completion_head_i.is_branch && (commit_redirect_dbg_cnt < 32)) begin
+        commit_redirect_dbg_cnt <= commit_redirect_dbg_cnt + 1;
+        $display("[commit][redirect] pc=0x%0h seq=%0d taken=%0b target=0x%0h valid=%0b", completion_head_i.pc,
+                 completion_head_i.rob_seq, completion_head_i.branch_taken, completion_head_i.branch_target,
+                 branch_redirect_valid_o);
+      end
+      if (commit_fire && completion_head_i.rob_idx == 0 && completion_head_i.is_branch) begin
+        $display("[commit][jal-redirect] redirect=%0b target=0x%0h", branch_redirect_valid_o, branch_redirect_target_o);
       end
       if (trap_pending) begin
         trap_valid_o <= 1'b1;
